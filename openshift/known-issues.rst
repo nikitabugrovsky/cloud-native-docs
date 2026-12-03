@@ -38,8 +38,10 @@ Two different manifest inconsistencies cause this failure:
   Red Hat Quay 3.16.7 backports the same fix as `PROJQUAY-11694 <https://issues.redhat.com/browse/PROJQUAY-11694>`_.
   No earlier release line, including 3.15 and 3.14, received this backport.
 
-Clusters that use the DRA Driver for NVIDIA GPUs have no workaround, because every Red Hat Quay version rejects the uncompressed layer in ``dra-driver-nvidia-gpu``.
-The procedure on this page blocks the DRA driver image, so the DRA driver pods cannot start in the disconnected cluster.
+Every Red Hat Quay version rejects the uncompressed layer in the NGC ``dra-driver-nvidia-gpu`` image, so the procedure on this page blocks it.
+The upstream DRA driver image contains no uncompressed layer.
+You can mirror the upstream image to Red Hat Quay and use it to run the DRA driver in a disconnected cluster.
+Refer to :ref:`openshift-known-issues-oc-mirror-dra-upstream`.
 
 Affected images
 ===============
@@ -84,6 +86,33 @@ The procedure blocks the two affected images so that ``oc-mirror`` mirrors the r
       $ oc apply -f <workspace>/working-dir/cluster-resources/cs-<catalog>.yaml
 
 #. Install the GPU Operator from the mirrored catalog.
+
+.. _openshift-known-issues-oc-mirror-dra-upstream:
+
+Use the upstream DRA driver image
+=================================
+
+The DRA driver publishes two images: an NGC image that the GPU Operator uses and an upstream image for standalone Helm installations.
+Only the base image differs between the two images.
+The upstream image, ``registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu:v0.5.1``, contains no uncompressed layer, so Red Hat Quay accepts it.
+
+#. Mirror the upstream DRA driver image to your mirror registry:
+
+   .. code-block:: console
+
+      $ oc image mirror registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu:v0.5.1 <mirror-registry>/<repository>/dra-driver-nvidia-gpu:v0.5.1
+
+#. Set the ``spec.draDriver`` fields of the ``GPUCluster`` custom resource to the mirrored image:
+
+   .. code-block:: yaml
+
+      spec:
+        draDriver:
+          repository: <mirror-registry>/<repository>
+          image: dra-driver-nvidia-gpu
+          version: v0.5.1
+
+For more information about the ``GPUCluster`` custom resource, refer to :ref:`dra-gpu-ocp`.
 
 Check an image for manifest problems
 ====================================
@@ -131,10 +160,36 @@ Newly installed clusters use RHCOS 10 nodes. A cluster that you upgraded from Op
 
 The GPU Operator bundle pins the default driver container image by digest. The image is based on RHEL 9. The Operator uses a digest-pinned driver image as-is, without per-node operating system tag resolution. The RHEL 9 driver container therefore runs on RHCOS 10 nodes and fails to load kernel modules.
 
+On x86_64 RHCOS 10 nodes, the driver container fails for a second reason. The ``-rhel10`` driver images for versions 595.91.07, 610.57.04, and 580.173.02 crash-loop in the Driver Toolkit preparation step with the following error:
+
+.. code-block:: output
+
+   Fast path not detected: building driver and modules
+   cp: cannot stat '/usr/bin/unzboot': No such file or directory
+
+These images were built from a script revision that precedes the aarch64 guard added in `NVIDIA/gpu-driver-container commit 49800c3e1 <https://github.com/NVIDIA/gpu-driver-container/commit/49800c3e1>`_. The ``ocp_dtk_entrypoint`` script in these images copies ``/usr/bin/unzboot`` on every architecture, but the ``install.sh`` script builds ``unzboot`` only on aarch64. On x86_64, the copy fails under ``set -eu``, and the container aborts.
+
+Affected driver versions
+========================
+
+The following driver versions fail on x86_64 RHCOS 10 nodes:
+
+* 595.91.07, the default driver for GPU Operator 26.7 patch releases
+* 610.57.04
+* 580.173.02
+
+The following driver versions work on x86_64 RHCOS 10 nodes:
+
+* 620.70.06
+* 615.71.10
+* 615.71.09
+* 595.112.07
+* 580.196.07
+
 Specify the driver version in the cluster policy
 ================================================
 
-#. Set ``spec.driver.version`` in the cluster policy to a floating driver version, such as ``${recommended}``. The Operator resolves the operating-system tag for each node and deploys ``${recommended}-rhel10`` on RHCOS 10 nodes:
+#. Set ``spec.driver.version`` in the cluster policy to a floating driver version. The Operator resolves the operating-system tag for each node and deploys the ``-rhel10`` image on RHCOS 10 nodes. For example, ``${recommended}``:
 
    .. code-block:: yaml
 
@@ -142,6 +197,15 @@ Specify the driver version in the cluster policy
         repository: nvcr.io/nvidia
         image: driver
         version: "${recommended}"
+
+   On x86_64 nodes, you must not set ``${recommended}``, because it is an affected driver version. Set a working driver version from the same driver branch instead, such as 595.112.07 or 580.196.07:
+
+   .. code-block:: yaml
+
+      driver:
+        repository: nvcr.io/nvidia
+        image: driver
+        version: "595.112.07"
 
    Alternatively, set the field to the RHEL 10 driver image digest for driver version ``${recommended}``:
 
@@ -151,6 +215,8 @@ Specify the driver version in the cluster policy
         repository: nvcr.io/nvidia
         image: driver
         version: "sha256:52b984c00817b08dcf5a0ed50dbba7b9f4d779614bde486a3483a4fb61dea3e5"
+
+   On x86_64 nodes, do not use this digest, because it pins the ``${recommended}`` RHEL 10 image. Pin the RHEL 10 image digest of a working driver version instead.
 
 #. Verify that the driver daemon set uses the RHEL 10 image:
 
